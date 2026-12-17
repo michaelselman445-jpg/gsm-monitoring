@@ -1,0 +1,79 @@
+name: GSM Uptime Check
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check site
+        id: check
+        run: |
+          HTTP_CODE=$(curl -s -m 15 -o /dev/null -w '%{http_code}' https://golfsocietymanager.com/ || echo "000")
+          if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "301" ] || [ "$HTTP_CODE" = "302" ]; then
+            echo "status=UP" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=DOWN" >> "$GITHUB_OUTPUT"
+          fi
+          echo "http_code=$HTTP_CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Read previous status
+        id: prev
+        run: |
+          if [ -f status.txt ]; then
+            echo "status=$(cat status.txt)" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=UNKNOWN" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Send DOWN alert
+        if: steps.check.outputs.status == 'DOWN' && steps.prev.outputs.status != 'DOWN'
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          ALERT_TO: ${{ secrets.ALERT_TO }}
+          HTTP_CODE: ${{ steps.check.outputs.http_code }}
+        run: |
+          printf 'From: GSM Monitoring <%s>\r\nTo: %s\r\nSubject: GSM SITE DOWN\r\n\r\ngolfsocietymanager.com is not responding correctly (HTTP %s) as of %s UTC.\r\n\r\nChecked from GitHub Actions, independent of the VPS itself.\r\n' \
+            "$SMTP_USER" "$ALERT_TO" "$HTTP_CODE" "$(date -u '+%Y-%m-%d %H:%M:%S')" > email.txt
+          curl --silent --show-error --ssl-reqd \
+            --url "smtps://${SMTP_HOST}:${SMTP_PORT}" \
+            --mail-from "$SMTP_USER" --mail-rcpt "$ALERT_TO" \
+            --user "${SMTP_USER}:${SMTP_PASS}" \
+            --upload-file email.txt
+
+      - name: Send RECOVERED alert
+        if: steps.check.outputs.status == 'UP' && steps.prev.outputs.status == 'DOWN'
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          ALERT_TO: ${{ secrets.ALERT_TO }}
+        run: |
+          printf 'From: GSM Monitoring <%s>\r\nTo: %s\r\nSubject: GSM site RECOVERED\r\n\r\ngolfsocietymanager.com is responding normally again as of %s UTC.\r\n' \
+            "$SMTP_USER" "$ALERT_TO" "$(date -u '+%Y-%m-%d %H:%M:%S')" > email.txt
+          curl --silent --show-error --ssl-reqd \
+            --url "smtps://${SMTP_HOST}:${SMTP_PORT}" \
+            --mail-from "$SMTP_USER" --mail-rcpt "$ALERT_TO" \
+            --user "${SMTP_USER}:${SMTP_PASS}" \
+            --upload-file email.txt
+
+      - name: Save and commit status
+        run: |
+          echo "${{ steps.check.outputs.status }}" > status.txt
+          git config user.name "gsm-monitoring-bot"
+          git config user.email "actions@github.com"
+          git add status.txt
+          git diff --staged --quiet || git commit -m "status: ${{ steps.check.outputs.status }}"
+          git push
